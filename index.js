@@ -152,12 +152,31 @@ function parseResources(raw) {
 }
 
 function loadState() {
-  try { return JSON.parse(fs.readFileSync(config.stateFile, 'utf8')); }
-  catch { return { processed: {} }; }
+  let raw;
+  try { raw = fs.readFileSync(config.stateFile, 'utf8'); }
+  catch (err) {
+    if (err.code === 'ENOENT') return { processed: {} }; // first run
+    throw err; // unreadable is not the same as empty — don't reprocess everything
+  }
+  try { return JSON.parse(raw); }
+  catch (err) {
+    const copy = `${config.stateFile}.corrupt`;
+    fs.renameSync(config.stateFile, copy);
+    log('error', 'State file is damaged — starting fresh, members may get duplicate PIN messages', { copy, err: err.message });
+    return { processed: {} };
+  }
+}
+
+// Writes to a temporary file and renames it into place, so being stopped
+// mid-write can't leave a half-written file behind.
+function writeJsonFile(file, data) {
+  const tmp = `${file}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
+  fs.renameSync(tmp, file);
 }
 
 function saveState(state) {
-  fs.writeFileSync(config.stateFile, JSON.stringify(state, null, 2));
+  writeJsonFile(config.stateFile, state);
 }
 
 function findProcessedByVisitorId(state, visitorId) {
@@ -1647,7 +1666,13 @@ async function runCycle() {
   cycleInProgress = true;
 
   try {
-    const state = loadState();
+    let state;
+    try {
+      state = loadState();
+    } catch (err) {
+      log('error', 'Could not read the state file — skipping this cycle', { file: config.stateFile, err: err.message });
+      return;
+    }
 
     // ── Gym members ─────────────────────────────────────────────────────────
     // Before reservations/events, which reuse a gym member's pass if they have one.
@@ -2172,6 +2197,16 @@ function validateConfig() {
 
 async function main() {
   validateConfig();
+
+  // Without a writable state file CourtPin can't remember who it has messaged,
+  // and would send the same PINs again every minute.
+  try {
+    saveState(loadState());
+  } catch (err) {
+    console.error(`❌  Cannot read or write STATE_FILE (${config.stateFile}): ${err.message}`);
+    process.exit(1);
+  }
+
   log('info', '🚀 CourtReserve ↔ UniFi Access integration starting', {
     clubName:             config.brand.clubName,
     notifyMinutesBefore:  config.notifyMinutesBefore,
