@@ -23,8 +23,8 @@ Everything lives in `index.js`, organized into these sections in order:
 3. **HTTP Clients** — `courtreserve` (axios, Basic Auth) and `unifi` (axios, Bearer token, self-signed cert bypass)
 4. **Email** — `sendUnlockNotificationEmail`, `sendUnlockNotificationSms`, `sendAccessEmail`, `_sendEmail` (shared transport helper), `sendAccessSms`
 5. **CourtReserve API** — `fetchTodaysReservations`, `fetchTodaysEventRegistrations`, `submitCourtReserveCheckIn`
-6. **UniFi Access API** — `generatePin`, `createVisitor`, `assignPin`, `assignPinWithFallback`, `deleteVisitor`, `unlockDoor`, `fetchExpiredUnifiVisitors`
-7. **Core Processing** — `processReservation`, `processEvents`, `cleanupExpiredVisitors`, `processUnlockWebhookEvent`, `runCycle`
+6. **UniFi Access API** — `generatePin`, `createVisitor`, `assignPin`, `assignPinWithFallback`, `deleteVisitor`, `unlockDoor`, `fetchExpiredUnifiVisitors`, `fetchGymVisitors`
+7. **Core Processing** — `processReservation`, `processEvents`, `syncGymMembers`, `cleanupExpiredVisitors`, `processUnlockWebhookEvent`, `runCycle`
 8. **Admin Server** — `startAdminServer` (includes the public `/webhook/unifi-unlock` route) and session helpers (`generateSessionId`, `isAuthenticated`, `getSessionId`)
 9. **Admin HTML** — `loginPage`, `dashboardPage` (return raw HTML strings, no templating engine)
 10. **Entrypoint** — `validateConfig`, `main`
@@ -85,6 +85,22 @@ When it matches, `processReservation` and the `pin_individual` branch of `proces
 
 ---
 
+## Gym members (optional, `GYM_MEMBERSHIP_KEYWORD`)
+
+`syncGymMembers()` (Core Processing) gives active members on a matching membership type access during open hours. It runs inside `runCycle()`, before reservations/events, at most every 10 minutes. User-facing docs: "Gym members" in `docs/configuration.md`.
+
+- **One UniFi visitor per member per day**, spanning that day's hours — deliberately not a permanent UniFi user, so access lapses at closing if CourtPin stops. Stored at `state.processed['gym:<memberId>']` (`type: 'gym'`), so the normal expiry cleanup and admin portal resend work on it.
+- **`state.gym`** holds the last known `hours` and `members[<memberId>] = { pin, notifiedPin }`. The PIN is kept across days so it stays stable; the welcome message goes out only when `notifiedPin` differs from the pass's PIN.
+- **Hours** come from `GET /api/v1/websitesettings/general` → `OperationHours`, as .NET ticks (100ns) from midnight, `Day` 1 = Monday … 7 = Sunday. 11:59 PM is treated as midnight so late bookings fall inside the pass.
+- **Finding members** pages through all of `GET /api/v1/member/get`; `membershipTypeId` is silently ignored as a filter. A failed or empty page aborts the sync, and each removal is confirmed with a direct lookup. Don't loosen this: a partial list must never revoke access.
+- **`findStandingAccess()`** is the check used by `processReservation` and `pin_individual` events to reuse an existing PIN — a gym pass covering the booking first, then `hasPermanentAccess()`. `hasPermanentAccess()` returns false for gym-tier members even if both keywords match.
+- **Gym visitors carry their own `remarks` tag, `GYM_MARKER`**, so the sync can delete ones missing from state (after a state reset they'd hold the member's usual PIN). `fetchExpiredUnifiVisitors()` accepts either tag.
+- A new gym member with a live booking visitor waits for it to expire, because it holds the PIN the gym pass needs.
+- Gym passes carry no `reservationId`, so auto check-in skips them.
+- **Unverified as of writing:** the contact field names on `member/get` (`Email`; phone tried as `Phone`/`PhoneNumber`/`MobilePhone`), and the exact name of the API key role for website settings. Confirm on first production run and update this section.
+
+---
+
 ## Email transport — priority logic
 
 `_sendEmail()` picks the transport with a simple, non-configurable priority: **if `RESEND_API_KEY` has any truthy value, Resend is used — full stop, regardless of whether SMTP variables are also populated.** SMTP (via nodemailer) is only used when `RESEND_API_KEY` is empty/unset. There is no merging or fallback between the two. If a user reports "I filled in SMTP but it's still using Resend," the fix is telling them to blank out `RESEND_API_KEY`, not a code change.
@@ -114,6 +130,7 @@ A `Dockerfile` is intentionally **not** committed to the repo root — Railway a
 ## CourtReserve API notes
 
 - Auth is HTTP Basic: `CR_ORG_ID` as username, `CR_API_KEY` as password, on every request via the `courtreserve` axios instance. **Despite its name, `CR_ORG_ID` must hold the API key's username** as shown in CourtReserve (Settings → API Access), which is not necessarily the org ID — confirmed in production: a deleted-and-reissued key came with a new username, and leaving `CR_ORG_ID` at the old value produced a ~75-minute outage of `Request failed with status code 401` on every call (2026-10-26). `CR_ORG_ID` isn't used anywhere except the Basic Auth username, so it's safe to change.
+- `GET /api/v1/websitesettings/general` — club hours for the gym feature; requires read access to website settings, which was **not** among the scoped key's roles as of 2026-10-26.
 - `GET /api/v1/reservationreport/listactive` — requires `ReservationReport` role with Read permission. Returns `Players[]` per reservation with `OrganizationMemberId`, `FirstName`, `LastName`, `Email`, `Phone`.
 - `GET /api/v1/eventregistrationreport/listactive` — requires `EventRegistrationReport` role with Read permission (separate role from reservations, must be enabled explicitly on the API key). Returns one row per registrant with `EventId`, `EventDateId`, `EventName`, `StartTime`, `EndTime`, `OrganizationMemberId`, `FirstName`, `LastName`, `Email`, `Phone`.
 - Both endpoints are queried for **today's date range only** (`startOfDay` to `endOfDay` in local time), not a rolling window. This is intentional — `StartTime`/`EndTime` come back with no timezone suffix, so the query and all time math assumes the `TZ` env var matches the facility's actual timezone. Getting `TZ` wrong is the most common real-world bug reported (see `docs/troubleshooting.md`).

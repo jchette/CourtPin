@@ -307,6 +307,18 @@ Failed to send email {"err":"535 Authentication failed"}
 
 ---
 
+## Gym members
+
+### Gym members are not getting access
+
+**Fix:** Check the logs for:
+- `Could not fetch club hours — no gym access can be granted` — the API key lacks read access to website settings, or no hours of operation are set in CourtReserve
+- `Gym member sync failed` — the API key lacks the `Member` role, or CourtReserve is unreachable
+- `Gym pass waiting for an existing booking PIN to expire` — normal; the pass is created after the booking ends
+- `Gym member has no contact details` — the pass works, but the PIN could not be sent. Look it up in the admin portal
+
+---
+
 ## General
 
 ### Service keeps restarting on Railway

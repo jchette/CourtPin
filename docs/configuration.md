@@ -53,6 +53,7 @@ AUTO_CHECKIN_ENABLED=false
 CHECKIN_WEBHOOK_SECRET=
 CHECKIN_STATUS_ID=
 PERMANENT_ACCESS_MEMBERSHIP_KEYWORD=
+GYM_MEMBERSHIP_KEYWORD=
 ```
 
 > **Note on hex colors:** Railway treats `#` as a comment character. Enter hex colors **without** the `#` symbol. For `#1a56db` enter `1a56db`. The code adds it automatically.
@@ -76,7 +77,8 @@ CourtReserve uses **HTTP Basic Authentication** — `CR_ORG_ID` is sent as the u
 | `ReservationReport` | Read | Today's court reservations; admin portal PIN lookup |
 | `EventRegistrationReport` | Read | Today's event registrations (including guests) |
 | `EventCalendar` | Read | Resolving an event session's reservation ID for auto check-in (`pin_individual` only) |
-| `Member` | Read | Permanent-access membership check (`PERMANENT_ACCESS_MEMBERSHIP_KEYWORD` only) |
+| `Member` | Read | Permanent-access membership check (`PERMANENT_ACCESS_MEMBERSHIP_KEYWORD`) and finding gym members (`GYM_MEMBERSHIP_KEYWORD`) |
+| Website settings (the role covering `GET /api/v1/websitesettings/general`) | Read | The club's hours of operation (`GYM_MEMBERSHIP_KEYWORD` only) |
 | `Check-In` | Write | Auto check-in (`AUTO_CHECKIN_ENABLED` only) |
 
 ---
@@ -226,3 +228,32 @@ Setting this makes CourtPin look the member up via CourtReserve's member API bef
 **Requires `PIN_MODE=static`.** The email sent to a matched member reuses the same `deriveStaticPin()` value CourtPin would otherwise have assigned as a new PIN — that's the only way to know what their permanent PIN already is, since UniFi never returns a PIN's plaintext on read, only a hash. If your gym members' permanent PINs weren't set to that same derivation, this feature will show them the wrong code — don't enable it in that case. Setting this keyword while `PIN_MODE=random` has no effect (logged as a startup warning).
 
 This currently applies to plain reservations and `EVENT_ACCESS_MODE=pin_individual` event registrations — not `pin_shared` or `unlock` mode, where there's one shared credential for the whole event rather than one per registrant.
+
+---
+
+## Gym members (optional)
+
+Gives members on a gym membership building access during the club's open hours, with no court booking needed.
+
+| Variable | Required | Default | Description |
+|---|---|---|---|
+| `GYM_MEMBERSHIP_KEYWORD` | No | — | Matched case-insensitively (substring) against CourtReserve's `MembershipTypeName` — `Gym` matches `Gym`, `Pro + Gym`, etc. Only **Active** members match. Leave blank to disable (default). |
+
+**How it works.** Every 10 minutes CourtPin checks CourtReserve and:
+
+- gives each active gym member a UniFi visitor pass for that day's open hours, on the doors in `UNIFI_RESOURCES`
+- sends new gym members one email (and SMS, if enabled) with their PIN and the hours. The PIN stays the same from day to day; if it ever has to change they are told the new one
+- removes the pass if the membership is cancelled, suspended or changed to a non-gym type
+
+When a gym member books a court, the booking email shows their usual PIN. If the booking runs outside open hours they get a separate PIN for it. If someone joins the gym tier while they have a booking PIN active, their gym pass starts once that PIN has expired.
+
+**Hours come from CourtReserve** (hours of operation in its website settings). A closing time of 11:59 PM is treated as midnight, and a day with no hours is treated as closed. Changes apply within 10 minutes. If CourtReserve can't be reached, the last known hours are used. These are weekly hours: CourtPin does not know about one-off holiday closures unless you change the hours in CourtReserve.
+
+**Setup**
+
+1. Give the CourtReserve API key read access to members and website settings (see the role table above).
+2. Make sure `STATE_FILE` is on persistent storage — on Railway, [attach a Volume](hosting.md). Otherwise every redeploy sends gym members the welcome message again.
+3. Delete any permanent PINs these members already have in UniFi. If they are left in place, the member's usual PIN is already taken, so CourtPin gives them a longer one, and the old PIN keeps working around the clock.
+4. Set `GYM_MEMBERSHIP_KEYWORD`. If `PERMANENT_ACCESS_MEMBERSHIP_KEYWORD` was set for the same members it can be cleared; if both match a member, the gym setting wins.
+
+CourtPin must be running each day to issue that day's passes. If it stops, existing passes expire at closing time. Works with either `PIN_MODE`. Auto check-in is not triggered by a gym member's PIN.

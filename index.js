@@ -14,7 +14,8 @@
  *     - pin_shared:     one Visitor + PIN shared across all registrants
  *     - unlock:         door(s) unlocked for the event duration, optional notification
  *  4. After reservations/events end + cleanup buffer, delete Visitors.
- *  5. Serve a mobile-friendly admin portal for PIN lookup and resend.
+ *  5. Optionally give active gym-tier members a pass for each day's open hours.
+ *  6. Serve a mobile-friendly admin portal for PIN lookup and resend.
  *
  * Required CourtReserve API roles : ReservationReport (Read), EventRegistrationReport (Read)
  * Required UniFi Access scopes    : view:credential, edit:visitor
@@ -130,6 +131,14 @@ const config = {
     // Empty/unset disables this feature entirely (default).
     membershipKeyword: process.env.PERMANENT_ACCESS_MEMBERSHIP_KEYWORD || '',
   },
+  gym: {
+    // Optional: members on a matching membership type get building access during
+    // the club's open hours, no booking needed — see syncGymMembers. Matched the
+    // same way as permanentAccess above. Unlike permanentAccess, CourtPin manages
+    // the credential itself, so access ends when the membership does.
+    // Empty/unset disables this feature entirely (default).
+    membershipKeyword: process.env.GYM_MEMBERSHIP_KEYWORD || '',
+  },
 };
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -205,6 +214,56 @@ function staticPinCandidates(memberId) {
     candidates.push(idStr.slice(-len));
   }
   return candidates;
+}
+
+// Club hours are held as { 1: { open, close }, … 7: … } — CourtReserve's day
+// numbers (Monday = 1 … Sunday = 7), minutes since local midnight. A day with
+// no entry is closed.
+const DAY_NAMES = ['', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+
+function parseTimeOfDay(value) {
+  // CourtReserve returns times of day as .NET ticks (100ns units), confirmed
+  // against live data: 180000000000 = 5:00 AM. "HH:mm[:ss]" is accepted too.
+  if (typeof value === 'number') return Math.floor(value / 600_000_000);
+  const m = /^(\d{1,2}):(\d{2})/.exec(value || '');
+  return m ? Number(m[1]) * 60 + Number(m[2]) : null;
+}
+
+function parseOperationHours(rows) {
+  const hours = {};
+  for (const row of rows) {
+    const open = parseTimeOfDay(row.OpenTime);
+    let close  = parseTimeOfDay(row.CloseTime);
+    if (open === null || close === null) continue;
+    if (close === 1439) close = 1440;  // 11:59 PM is how "until midnight" is entered
+    if (close <= open)  close += 1440; // closes after midnight
+    hours[row.Day] = { open, close };
+  }
+  return hours;
+}
+
+function hoursWindow(hours, date) {
+  // The open-to-close window for the given local date, or null if closed.
+  const h = hours[date.getDay() || 7];
+  if (!h) return null;
+  const at = mins => toEpoch(new Date(date.getFullYear(), date.getMonth(), date.getDate(), 0, mins));
+  return { startEpoch: at(h.open), endEpoch: at(h.close) };
+}
+
+function describeHours(hours) {
+  const fmt = mins => {
+    const m = mins % 1440;
+    if (m === 0) return 'midnight';
+    return `${Math.floor(m / 60) % 12 || 12}:${String(m % 60).padStart(2, '0')} ${m < 720 ? 'AM' : 'PM'}`;
+  };
+  const lines = [1, 2, 3, 4, 5, 6, 7].map(d => hours[d] ? `${fmt(hours[d].open)} to ${fmt(hours[d].close)}` : 'Closed');
+  if (new Set(lines).size === 1) return [`Every day: ${lines[0]}`];
+  return lines.map((line, i) => `${DAY_NAMES[i + 1]}: ${line}`);
+}
+
+function membershipMatches(member, keyword) {
+  return !!keyword && member.MembershipStatus === 'Active' &&
+         (member.MembershipTypeName || '').toLowerCase().includes(keyword.toLowerCase());
 }
 
 // ─── HTTP Clients ─────────────────────────────────────────────────────────────
@@ -370,6 +429,60 @@ async function sendAccessEmail({ to, memberName, pin, startDate, endDate, courts
   log('info', 'Access email sent', { to });
 }
 
+async function sendGymAccessEmail({ to, memberName, pin, hours }) {
+  const b = config.brand;
+
+  const contactLines = [
+    b.phone   ? `📞 ${b.phone}`   : '',
+    b.website ? `🌐 ${b.website}` : '',
+    b.address ? `📍 ${b.address}` : '',
+  ].filter(Boolean).join('&nbsp;&nbsp;·&nbsp;&nbsp;');
+
+  const hoursRows = describeHours(hours)
+    .map(line => `<p style="margin: 6px 0; font-size: 14px;">🕐 ${line}</p>`)
+    .join('\n        ');
+
+  // Styles are inlined for the same reason as sendAccessEmail.
+  const html = `<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8"/>
+</head>
+<body style="font-family: Arial, sans-serif; background: #f4f4f4; margin: 0; padding: 0;">
+  <div style="max-width: 600px; margin: 40px auto; background: #fff; border-radius: 8px; overflow: hidden; box-shadow: 0 2px 8px rgba(0,0,0,.1);">
+    <div style="background: ${b.headerColor}; color: #fff; padding: 28px 32px; text-align: center;">
+      <h1 style="margin: 0; font-size: 24px; font-weight: 700;">${b.clubName}</h1>
+      ${b.tagline ? `<p style="margin: 6px 0 0; font-size: 13px; opacity: .85;">${b.tagline}</p>` : ''}
+    </div>
+    <div style="padding: 32px; color: #333;">
+      <p style="font-size:16px; margin:0;">Hi <strong>${memberName}</strong>,</p>
+      <p style="margin-top:8px; color:#555;">Your membership includes gym access. Use the PIN below to enter the building any time during open hours.</p>
+      <div style="background: #f5f7ff; border: 2px dashed ${b.accentColor}; border-radius: 10px; text-align: center; margin: 24px 0; padding: 24px;">
+        <div style="font-size: 52px; font-weight: bold; letter-spacing: 14px; color: ${b.accentColor};">${pin}</div>
+        <div style="font-size: 13px; color: #666; margin-top: 6px;">Enter this PIN at the front door keypad</div>
+      </div>
+      <div style="background: #f9f9f9; border-radius: 8px; padding: 16px; margin-top: 16px; border-left: 4px solid ${b.accentColor};">
+        <p style="margin: 6px 0; font-size: 14px;"><strong>Open hours</strong></p>
+        ${hoursRows}
+      </div>
+      <div style="margin-top: 24px; font-size: 13px; color: #777; line-height: 1.6; background: #fffbf0; border-radius: 6px; padding: 12px 16px; border: 1px solid #ffe8a0;">
+        Keep this email: your PIN stays the same from day to day, and we will let you know if it ever changes.
+        Please do not share your PIN. Contact the front desk with any questions.
+      </div>
+    </div>
+    <div style="text-align: center; font-size: 12px; color: #aaa; padding: 20px 16px; border-top: 1px solid #f0f0f0; line-height: 1.8;">
+      <strong style="color: #888;">${b.clubName}</strong><br/>
+      ${contactLines ? `${contactLines}<br/>` : ''}
+      This is an automated message — please do not reply to this email.
+    </div>
+  </div>
+</body>
+</html>`;
+
+  await _sendEmail(to, `${b.clubName} Gym Access PIN`, html);
+  log('info', 'Gym access email sent', { to });
+}
+
 // ── Shared email transport helper ─────────────────────────────────────────────
 async function _sendEmail(to, subject, html) {
   if (config.email.resendApiKey) {
@@ -458,6 +571,31 @@ async function sendAccessSms({ to, memberName, pin, startDate, courts, accessBuf
   } else {
     throw new Error(`Twilio unexpected response: ${JSON.stringify(resp.data)}`);
   }
+}
+
+async function sendGymAccessSms({ to, memberName, pin }) {
+  const body = [
+    `${config.brand.clubName}`,
+    `Your Gym Access PIN`,
+    ``,
+    `Hi ${memberName},`,
+    `PIN: ${pin}`,
+    ``,
+    `Enter this PIN at the front door keypad any time during open hours.`,
+    ``,
+    `Do not share this PIN.`,
+  ].join('\n');
+
+  const cleaned = to.replace(/\D/g, '');
+  const e164    = cleaned.startsWith('1') ? `+${cleaned}` : `+1${cleaned}`;
+
+  const resp = await axios.post(
+    `https://api.twilio.com/2010-04-01/Accounts/${config.twilio.accountSid}/Messages.json`,
+    new URLSearchParams({ From: config.twilio.fromNumber, To: e164, Body: body }).toString(),
+    { auth: { username: config.twilio.accountSid, password: config.twilio.authToken }, headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, timeout: 10_000 }
+  );
+  if (resp.data?.sid) { log('info', 'Gym access SMS sent', { to: e164, sid: resp.data.sid }); }
+  else { throw new Error(`Twilio unexpected response: ${JSON.stringify(resp.data)}`); }
 }
 
 // ─── CourtReserve API ─────────────────────────────────────────────────────────
@@ -559,6 +697,50 @@ async function fetchEventReservationId(eventId, sessionStart, sessionEnd) {
   return match ? match.ReservationId : null;
 }
 
+async function fetchMemberPage(params) {
+  const resp = await courtreserve.get('/api/v1/member/get', {
+    params: { includeUserDefinedFields: false, includeRatings: false, ...params },
+  });
+  if (!resp.data?.IsSuccessStatusCode || !Array.isArray(resp.data.Data?.Members)) {
+    throw new Error(`CourtReserve member lookup error: ${resp.data?.ErrorMessage || 'unknown'}`);
+  }
+  return resp.data.Data;
+}
+
+async function fetchMember(memberId) {
+  const { Members } = await fetchMemberPage({ organizationMemberId: memberId, pageSize: 1, pageNumber: 1 });
+  return Members.find(m => String(m.OrganizationMemberId) === String(memberId)) || null;
+}
+
+// Every active member on a gym tier. There is no server-side filter by
+// membership type (confirmed: membershipTypeId is silently ignored), so this
+// reads the whole member list. Any failed page throws — a partial list must
+// never be mistaken for members having left.
+async function fetchGymMembers() {
+  const gymMembers = [];
+  let totalPages = 1;
+  for (let pageNumber = 1; pageNumber <= totalPages; pageNumber++) {
+    const page = await fetchMemberPage({ pageSize: 100, pageNumber });
+    totalPages = page.TotalPages || 1;
+    if (!page.Members.length) throw new Error(`CourtReserve returned an empty member page (${pageNumber} of ${totalPages})`);
+    gymMembers.push(...page.Members.filter(m => membershipMatches(m, config.gym.membershipKeyword)));
+  }
+  return gymMembers;
+}
+
+// The club's weekly hours from CourtReserve's website settings. Requires read
+// access to website settings on CR_API_KEY (see docs/configuration.md).
+async function fetchClubHours() {
+  const resp = await courtreserve.get('/api/v1/websitesettings/general');
+  const rows = resp.data?.Data?.OperationHours;
+  if (!resp.data?.IsSuccessStatusCode || !Array.isArray(rows)) {
+    throw new Error(`CourtReserve hours lookup error: ${resp.data?.ErrorMessage || 'no OperationHours returned'}`);
+  }
+  const hours = parseOperationHours(rows);
+  if (!Object.keys(hours).length) throw new Error('CourtReserve returned no usable hours of operation');
+  return hours;
+}
+
 // Looks up whether a member already holds a permanent 24/7 UniFi credential
 // (see config.permanentAccess.membershipKeyword) via CourtReserve's member
 // lookup, so processReservation/processEvents can skip issuing them a second,
@@ -569,24 +751,14 @@ async function hasPermanentAccess(memberId) {
   if (!config.permanentAccess.membershipKeyword || !memberId || config.pinMode !== 'static') return false;
 
   try {
-    const resp = await courtreserve.get('/api/v1/member/get', {
-      params: {
-        organizationMemberId:     memberId,
-        pageSize:                 1,
-        pageNumber:                1,
-        includeUserDefinedFields: false,
-        includeRatings:           false,
-      },
-    });
-
-    if (!resp.data?.IsSuccessStatusCode) return false;
-
-    const member = resp.data.Data?.Members?.[0];
+    const member = await fetchMember(memberId);
     if (!member) return false;
 
-    const keyword = config.permanentAccess.membershipKeyword.toLowerCase();
-    return member.MembershipStatus === 'Active' &&
-           (member.MembershipTypeName || '').toLowerCase().includes(keyword);
+    // Gym-tier members get their access from syncGymMembers instead — telling
+    // them a permanent PIN works would be wrong once those are retired.
+    if (membershipMatches(member, config.gym.membershipKeyword)) return false;
+
+    return membershipMatches(member, config.permanentAccess.membershipKeyword);
   } catch (err) {
     log('warn', 'Permanent-access membership lookup failed — proceeding with normal PIN flow', { memberId, err: err.message });
     return false;
@@ -623,8 +795,11 @@ async function generatePin() {
 // tell them apart from visitors created by staff or other integrations —
 // see CREATED_BY_MARKER usage in fetchExpiredUnifiVisitors().
 const CREATED_BY_MARKER = 'Created by CourtPin';
+// Gym passes get their own tag so syncGymMembers can find and remove ones that
+// state.json no longer knows about before they expire.
+const GYM_MARKER = 'Created by CourtPin (gym access)';
 
-async function createVisitor({ firstName, lastName, email, phone, startTime, endTime }) {
+async function createVisitor({ firstName, lastName, email, phone, startTime, endTime, remarks = CREATED_BY_MARKER }) {
   const resp = await unifi.post('/api/v1/developer/visitors', {
     first_name:   firstName,
     last_name:    lastName,
@@ -633,7 +808,7 @@ async function createVisitor({ firstName, lastName, email, phone, startTime, end
     start_time:   startTime,
     end_time:     endTime,
     visit_reason: 'Others',
-    remarks:      CREATED_BY_MARKER,
+    remarks,
     resources:    config.unifi.resources,
   });
   if (resp.data?.code !== 'SUCCESS') throw new Error(`Create visitor failed: ${JSON.stringify(resp.data)}`);
@@ -740,7 +915,7 @@ async function fetchExpiredUnifiVisitors() {
     if (resp.data?.code !== 'SUCCESS') return [];
     const nowSec = Math.floor(Date.now() / 1000);
     return (resp.data.data || []).filter(v =>
-      v.end_time && v.end_time < nowSec && v.remarks === CREATED_BY_MARKER
+      v.end_time && v.end_time < nowSec && (v.remarks === CREATED_BY_MARKER || v.remarks === GYM_MARKER)
     );
   } catch (err) {
     log('warn', 'Could not fetch visitor list from UniFi', { err: err.message });
@@ -748,7 +923,36 @@ async function fetchExpiredUnifiVisitors() {
   }
 }
 
+async function fetchGymVisitors() {
+  const visitors = [];
+  const pageSize = 200;
+  for (let page = 1; ; page++) {
+    const resp = await unifi.get('/api/v1/developer/visitors', { params: { page_num: page, page_size: pageSize } });
+    if (resp.data?.code !== 'SUCCESS') throw new Error(`List visitors failed: ${resp.data?.code}`);
+    const rows = resp.data.data || [];
+    visitors.push(...rows.filter(v => v.remarks === GYM_MARKER));
+    if (rows.length < pageSize) return visitors;
+  }
+}
+
 // ─── Core Processing ──────────────────────────────────────────────────────────
+
+// Returns the PIN a member can already use for the whole of a booking, or null
+// if they need a temporary one. Either a gym pass covering the booking (see
+// syncGymMembers) or a permanent credential set up outside CourtPin.
+// accessBufferMinutes is how early that PIN really works, for the email/SMS: a
+// gym pass doesn't open the door before opening time.
+async function findStandingAccess(memberId, startDate, endDate, bufferMins, state) {
+  const pass = memberId && state.processed[`gym:${memberId}`];
+  if (pass && pass.startEpoch <= toEpoch(startDate) && pass.endEpoch >= toEpoch(endDate)) {
+    const minutesOpen = Math.floor((toEpoch(startDate) - pass.startEpoch) / 60);
+    return { pin: pass.pin, accessBufferMinutes: Math.min(bufferMins, minutesOpen) };
+  }
+  if (await hasPermanentAccess(memberId)) {
+    return { pin: deriveStaticPin(memberId), accessBufferMinutes: bufferMins };
+  }
+  return null;
+}
 
 async function processReservation(reservation, state) {
   const reservationId = String(reservation.Id);
@@ -809,20 +1013,21 @@ async function processReservation(reservation, state) {
     const memberName = `${FirstName || ''} ${LastName || ''}`.trim() || 'Member';
     log('info', 'Processing player', { reservationId, memberId, minutesUntilStart: Math.round(minutesUntilStart) });
 
-    // Member already has a permanent 24/7 UniFi credential (see config.permanentAccess) —
-    // skip creating a second, temporary PIN that would just collide with their existing one.
-    // Their permanent PIN is assumed to be the same PIN_MODE=static derivation CourtPin
-    // would otherwise assign, so it's reused directly rather than stored separately.
-    if (await hasPermanentAccess(memberId)) {
-      const pin = deriveStaticPin(memberId);
+    // Member already has a working PIN — a gym pass, or a permanent 24/7 UniFi credential
+    // (see config.permanentAccess) — so skip creating a second, temporary PIN that would
+    // just collide with it. A permanent PIN is assumed to be the same PIN_MODE=static
+    // derivation CourtPin would otherwise assign, so it's reused directly.
+    const standing = await findStandingAccess(memberId, startDate, endDate, config.accessBufferMinutes, state);
+    if (standing) {
+      const { pin, accessBufferMinutes } = standing;
       try {
-        await sendAccessEmail({ to: email, memberName, pin, startDate, endDate, courts, accessBufferMinutes: config.accessBufferMinutes });
+        await sendAccessEmail({ to: email, memberName, pin, startDate, endDate, courts, accessBufferMinutes });
       } catch (err) {
         log('error', 'Failed to send email to permanent-access member', { email, err: err.message });
       }
       if (config.twilio.enabled && phone) {
         try {
-          await sendAccessSms({ to: phone, memberName, pin, startDate, courts, accessBufferMinutes: config.accessBufferMinutes });
+          await sendAccessSms({ to: phone, memberName, pin, startDate, courts, accessBufferMinutes });
         } catch (err) {
           log('error', 'Failed to send SMS to permanent-access member', { phone, err: err.message });
         }
@@ -841,7 +1046,7 @@ async function processReservation(reservation, state) {
         permanentAccess: true, // no UniFi visitor created — member already has standing access
       };
       saveState(state);
-      log('info', '✅ Permanent-access member — reused existing PIN, no visitor created', { reservationId, memberId, pin });
+      log('info', '✅ Member has standing access — reused existing PIN, no visitor created', { reservationId, memberId, pin });
       continue;
     }
 
@@ -997,21 +1202,22 @@ async function processEvents(registrations, state) {
           reservationIdFetched = true;
         }
 
-        // Member already has a permanent 24/7 UniFi credential — see the same
-        // check/comment in processReservation.
-        if (await hasPermanentAccess(memberId)) {
-          const pin = deriveStaticPin(memberId);
-          try { await sendAccessEmail({ to: email, memberName, pin, startDate, endDate, courts: eventName, accessBufferMinutes: bufferMins, courtLabel: 'Event' }); }
+        // Member already has a working PIN — see the same check/comment in
+        // processReservation.
+        const standing = await findStandingAccess(memberId, startDate, endDate, bufferMins, state);
+        if (standing) {
+          const { pin, accessBufferMinutes } = standing;
+          try { await sendAccessEmail({ to: email, memberName, pin, startDate, endDate, courts: eventName, accessBufferMinutes, courtLabel: 'Event' }); }
           catch (err) { log('error', 'Failed to send event email to permanent-access member', { email, err: err.message }); }
 
           if (config.twilio.enabled && phone) {
-            try { await sendAccessSms({ to: phone, memberName, pin, startDate, courts: eventName, accessBufferMinutes: bufferMins }); }
+            try { await sendAccessSms({ to: phone, memberName, pin, startDate, courts: eventName, accessBufferMinutes }); }
             catch (err) { log('error', 'Failed to send event SMS to permanent-access member', { phone, err: err.message }); }
           }
 
           state.processed[stateKey] = { memberId, reservationId, email, pin, memberName, phone, court: eventName, startEpoch: toEpoch(startDate), endEpoch, processedAt: Math.floor(nowMs / 1000), type: 'event', permanentAccess: true };
           saveState(state);
-          log('info', '✅ Permanent-access event registrant — reused existing PIN, no visitor created', { stateKey, pin });
+          log('info', '✅ Event registrant has standing access — reused existing PIN, no visitor created', { stateKey, pin });
           continue;
         }
 
@@ -1151,6 +1357,195 @@ async function processEvents(registrations, state) {
   }
 }
 
+const GYM_SYNC_INTERVAL_MS = 10 * 60_000;
+let lastGymSyncMs = 0;
+
+// Gives every active gym-tier member building access during the club's open
+// hours, and takes it away when the membership ends.
+//
+// Access is one UniFi visitor per member per day, spanning that day's hours,
+// rather than a permanent credential: if CourtPin stops running, access lapses
+// at closing time instead of staying open indefinitely. Two pieces of state:
+//   state.processed['gym:<memberId>'] — today's pass (expires like any visitor)
+//   state.gym.members[<memberId>]     — the member's PIN, kept across days so it
+//                                       stays the same, and which PIN they were
+//                                       last told
+async function syncGymMembers(state) {
+  if (!config.gym.membershipKeyword) return;
+  if (Date.now() - lastGymSyncMs < GYM_SYNC_INTERVAL_MS) return;
+  lastGymSyncMs = Date.now();
+
+  if (!state.gym) state.gym = { hours: null, members: {} };
+  const roster = state.gym.members;
+
+  try {
+    state.gym.hours = await fetchClubHours();
+    saveState(state);
+  } catch (err) {
+    log(state.gym.hours ? 'warn' : 'error',
+      state.gym.hours ? 'Could not refresh club hours — using the last known hours'
+                      : 'Could not fetch club hours — no gym access can be granted', { err: err.message });
+  }
+
+  const gymMembers = await fetchGymMembers();
+  const activeIds  = new Set(gymMembers.map(m => String(m.OrganizationMemberId)));
+
+  // ── Remove members who are no longer on an active gym membership ─────────────
+  const knownIds = new Set([
+    ...Object.keys(roster),
+    ...Object.keys(state.processed).filter(k => k.startsWith('gym:')).map(k => k.slice(4)),
+  ]);
+  for (const memberId of knownIds) {
+    if (activeIds.has(memberId)) continue;
+    const passKey = `gym:${memberId}`;
+    try {
+      // Confirm directly: a member can be missed if the list shifts between pages.
+      const member = await fetchMember(memberId);
+      if (member && membershipMatches(member, config.gym.membershipKeyword)) continue;
+
+      if (state.processed[passKey]) await deleteVisitor(state.processed[passKey].visitorId);
+      delete state.processed[passKey];
+      // Upcoming bookings that relied on the pass need a PIN of their own now.
+      for (const [key, v] of Object.entries(state.processed)) {
+        if (!v.visitorId && String(v.memberId) === memberId && v.endEpoch > Date.now() / 1000) delete state.processed[key];
+      }
+      delete roster[memberId];
+      saveState(state);
+      log('info', 'Gym access removed — membership no longer active', { memberId });
+    } catch (err) {
+      log('error', 'Could not remove gym access — will retry', { memberId, err: err.message });
+    }
+  }
+
+  // ── Remove gym passes UniFi has but state.json doesn't ───────────────────────
+  // After a state reset these would block the member's usual PIN. Also catches
+  // a removal above that UniFi didn't accept.
+  try {
+    const known = new Set(Object.values(state.processed).map(v => v.visitorId).filter(Boolean));
+    for (const visitor of await fetchGymVisitors()) {
+      if (known.has(visitor.id)) continue;
+      log('info', 'Removing untracked gym pass', { visitorId: visitor.id });
+      await deleteVisitor(visitor.id);
+    }
+  } catch (err) {
+    log('warn', 'Could not check UniFi for untracked gym passes', { err: err.message });
+  }
+
+  if (!state.gym.hours) return;
+
+  for (const member of gymMembers) {
+    await syncGymMember(member, state).catch(err =>
+      log('error', 'Failed to update gym access — will retry', { memberId: member.OrganizationMemberId, err: err.message })
+    );
+  }
+}
+
+async function syncGymMember(member, state) {
+  const memberId   = String(member.OrganizationMemberId);
+  const passKey    = `gym:${memberId}`;
+  const nowSec     = Math.floor(Date.now() / 1000);
+  const today      = hoursWindow(state.gym.hours, new Date());
+  const wanted     = today && today.endEpoch > nowSec ? today : null;
+  const memberName = `${member.FirstName || ''} ${member.LastName || ''}`.trim() || 'Member';
+  const email      = member.Email || '';
+  const phone      = member.Phone || member.PhoneNumber || member.MobilePhone || '';
+
+  // Drop a pass that has expired, or whose hours changed in CourtReserve. A pass
+  // from yesterday that runs past midnight is left to finish.
+  let pass = state.processed[passKey];
+  if (pass) {
+    const expired   = pass.endEpoch <= nowSec;
+    const isToday   = pass.day === fmtLocalDatetime(new Date()).slice(0, 10);
+    const unchanged = wanted && pass.startEpoch === wanted.startEpoch && pass.endEpoch === wanted.endEpoch;
+    if (expired || (isToday && !unchanged)) {
+      await deleteVisitor(pass.visitorId);
+      delete state.processed[passKey];
+      saveState(state);
+      pass = null;
+    }
+  }
+
+  if (!pass) {
+    if (!wanted) return; // closed today, or already past closing
+
+    // A temporary PIN from a booking made before they joined the gym tier holds
+    // the PIN we want. Wait for it to be cleaned up instead of giving the member
+    // a different one — they can already get in with it.
+    const booked = Object.entries(state.processed).some(([key, v]) =>
+      key !== passKey && v.visitorId && String(v.memberId) === memberId);
+    if (booked) {
+      log('info', 'Gym pass waiting for an existing booking PIN to expire', { memberId });
+      return;
+    }
+
+    const visitor = await createVisitor({
+      firstName: member.FirstName || 'Member',
+      lastName:  member.LastName  || '',
+      email,
+      phone,
+      startTime: wanted.startEpoch,
+      endTime:   wanted.endEpoch,
+      remarks:   GYM_MARKER,
+    });
+
+    let pin;
+    try {
+      pin = await assignGymPin(visitor.id, memberId, state.gym.members[memberId]?.pin);
+    } catch (err) {
+      await deleteVisitor(visitor.id).catch(() => {});
+      throw err;
+    }
+
+    pass = {
+      visitorId: visitor.id, memberId, email, pin, memberName, phone,
+      court: 'Gym access', day: fmtLocalDatetime(new Date()).slice(0, 10),
+      startEpoch: wanted.startEpoch, endEpoch: wanted.endEpoch, processedAt: nowSec, type: 'gym',
+    };
+    state.processed[passKey] = pass;
+    state.gym.members[memberId] = { ...state.gym.members[memberId], pin };
+    saveState(state);
+    log('info', '✅ Gym pass created', { memberId, pin });
+  }
+
+  // Tell the member their PIN once, and again only if it changes. Kept separate
+  // from creating the pass so a failed email is retried on the next sync.
+  const record = state.gym.members[memberId] || (state.gym.members[memberId] = { pin: pass.pin });
+  if (record.notifiedPin === pass.pin) return;
+  if (!email && !(config.twilio.enabled && phone)) {
+    log('warn', 'Gym member has no contact details — their PIN is in the admin portal', { memberId });
+    return;
+  }
+  await notifyGymMember({ email, phone, memberName, pin: pass.pin, hours: state.gym.hours });
+  record.notifiedPin = pass.pin;
+  saveState(state);
+}
+
+async function assignGymPin(visitorId, memberId, previousPin) {
+  if (previousPin) {
+    try {
+      await assignPin(visitorId, previousPin);
+      return previousPin;
+    } catch (err) {
+      log('warn', 'Gym member\'s usual PIN rejected — assigning another', { memberId, err: err.message });
+    }
+  }
+  return assignPinWithFallback(visitorId, memberId);
+}
+
+// Throws only if nothing was delivered: an SMS failure after a successful email
+// is logged, so the caller doesn't retry and send the email twice.
+async function notifyGymMember({ email, phone, memberName, pin, hours }) {
+  if (email) await sendGymAccessEmail({ to: email, memberName, pin, hours });
+  if (config.twilio.enabled && phone) {
+    try {
+      await sendGymAccessSms({ to: phone, memberName, pin });
+    } catch (err) {
+      if (!email) throw err;
+      log('error', 'Failed to send gym access SMS', { phone, err: err.message });
+    }
+  }
+}
+
 async function cleanupExpiredVisitors(state) {
   const nowSec = Math.floor(Date.now() / 1000);
   const buffer = config.cleanupBufferMinutes * 60;
@@ -1253,6 +1648,12 @@ async function runCycle() {
 
   try {
     const state = loadState();
+
+    // ── Gym members ─────────────────────────────────────────────────────────
+    // Before reservations/events, which reuse a gym member's pass if they have one.
+    await syncGymMembers(state).catch(err =>
+      log('error', 'Gym member sync failed — existing gym passes left as they are', { err: err.message })
+    );
 
     // ── Reservations ────────────────────────────────────────────────────────
     let reservations = [];
@@ -1394,6 +1795,12 @@ function startAdminServer() {
           if (!entry)     return sendJson(404, { error: 'Record not found.' });
           if (!entry.pin) return sendJson(409, { error: 'PIN not stored for this record.' });
 
+          if (entry.type === 'gym') {
+            await notifyGymMember({ ...entry, hours: state.gym.hours });
+            log('info', 'Admin resend (gym)', { playerId, email: entry.email });
+            return sendJson(200, { success: true, pin: entry.pin, sentTo: entry.email || entry.phone });
+          }
+
           // Try to get fresh details from CourtReserve
           let memberName = entry.memberName || entry.email;
           let courts     = entry.court  || '';
@@ -1442,6 +1849,7 @@ function startAdminServer() {
           const parts       = key.split(':');
           const isEvent     = parts[0] === 'evt';
           // reservation key: "reservationId:memberId"
+          // gym key:         "gym:memberId"
           // event key:       "evt:eventId:eventDateId:memberId"  or  "evt:eventId:eventDateId:shared"
           const reservationId = isEvent ? parts.slice(1, 3).join(':') : parts[0];
           const playerId      = isEvent ? (parts[3] || parts[2]) : parts[1];
@@ -1528,6 +1936,7 @@ function dashboardPage(active) {
     const typeLabel = r.type === 'event'        ? 'Event'
                     : r.type === 'event_shared' ? 'Event (shared PIN)'
                     : r.type === 'event_unlock' ? 'Event (door unlock)'
+                    : r.type === 'gym'          ? 'Gym member'
                     : 'Reservation';
 
     return `
@@ -1550,7 +1959,7 @@ function dashboardPage(active) {
           <span class="detail-value"><a href="tel:${r.phone}" class="phone-link">${r.phone}</a></span>
         </div>` : ''}
         <div class="detail-item">
-          <span class="detail-label">${r.type && r.type !== 'reservation' ? 'Event' : 'Court'}</span>
+          <span class="detail-label">${r.type === 'gym' ? 'Access' : isEvent ? 'Event' : 'Court'}</span>
           <span class="detail-value">${r.court || '—'}</span>
         </div>
         <div class="detail-item">
@@ -1558,8 +1967,8 @@ function dashboardPage(active) {
           <span class="detail-value">${r.date}</span>
         </div>
         <div class="detail-item">
-          <span class="detail-label">Reservation ID</span>
-          <span class="detail-value id-val">${r.reservationId}</span>
+          <span class="detail-label">${r.type === 'gym' ? 'Member ID' : 'Reservation ID'}</span>
+          <span class="detail-value id-val">${r.type === 'gym' ? r.playerId : r.reservationId}</span>
         </div>
       </div>
       ${r.pin
@@ -1777,6 +2186,7 @@ async function main() {
     eventUnlockNotify:    config.events.unlockNotify,
     resources:            config.unifi.resources,
     checkinEnabled:       config.checkin.enabled,
+    gymKeyword:           config.gym.membershipKeyword || 'off',
   });
 
   startAdminServer();

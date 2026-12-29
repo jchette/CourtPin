@@ -44,6 +44,8 @@ The dashboard shows one card per active reservation today, sorted by start time.
 | **Access PIN** | Displayed in large digits |
 | **Resend button** | Resends email and SMS instantly |
 
+Gym members (if `GYM_MEMBERSHIP_KEYWORD` is set) also get a card on each open day, marked **Gym member**, showing the open hours and their member ID. **Resend** sends their gym PIN email again.
+
 ---
 
 ## Searching

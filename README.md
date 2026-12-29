@@ -32,6 +32,8 @@ Optionally, entering that PIN at the door can also submit the member's CourtRese
 
 Optionally, members whose CourtReserve membership tier already has permanent 24/7 UniFi access (e.g. a gym add-on) can be skipped so they're not issued a confusing second, temporary PIN — see `PERMANENT_ACCESS_MEMBERSHIP_KEYWORD` in [docs/configuration.md](docs/configuration.md).
 
+Optionally, members on a gym membership can get a PIN that works during the club's open hours without booking a court, with the hours synced from CourtReserve — see `GYM_MEMBERSHIP_KEYWORD` in [docs/configuration.md](docs/configuration.md#gym-members-optional).
+
 ---
 
 ## Example timeline
