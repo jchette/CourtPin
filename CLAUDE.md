@@ -25,9 +25,10 @@ Everything lives in `index.js`, organized into these sections in order:
 5. **CourtReserve API** — `fetchTodaysReservations`, `fetchTodaysEventRegistrations`, `submitCourtReserveCheckIn`
 6. **UniFi Access API** — `generatePin`, `createVisitor`, `assignPin`, `assignPinWithFallback`, `deleteVisitor`, `unlockDoor`, `fetchExpiredUnifiVisitors`, `fetchGymVisitors`
 7. **Core Processing** — `processReservation`, `processEvents`, `syncGymMembers`, `cleanupExpiredVisitors`, `processUnlockWebhookEvent`, `runCycle`
-8. **Admin Server** — `startAdminServer` (includes the public `/webhook/unifi-unlock` route) and session helpers (`generateSessionId`, `isAuthenticated`, `getSessionId`)
-9. **Admin HTML** — `loginPage`, `dashboardPage` (return raw HTML strings, no templating engine)
-10. **Entrypoint** — `validateConfig`, `main`
+8. **Monitoring** — `monitor` record, `recordDelivery`/`recordChange`/`recordCall`, `sendServiceAlerts`, `MCP_TOOLS`, `handleMcpRequest`
+9. **Admin Server** — `startAdminServer` (includes the public `/webhook/unifi-unlock` route) and session helpers (`generateSessionId`, `isAuthenticated`, `getSessionId`)
+10. **Admin HTML** — `loginPage`, `dashboardPage` (return raw HTML strings, no templating engine)
+11. **Entrypoint** — `validateConfig`, `main`
 
 When adding a feature, find the matching section and keep new code there rather than appending to the bottom of the file.
 
@@ -45,6 +46,8 @@ Every minute, `runCycle()`:
 
 ### Reservations
 One UniFi Visitor + one PIN per player on the reservation. State key: `reservationId:memberId`.
+
+**Back-to-back bookings share a visitor.** `issueVisitorPin()` (used by reservations and `pin_individual` events) extends a member's live visitor to cover the next booking instead of creating a second, which would collide with the member's own PIN and give them a longer one (25 such rejections in one production week, Dec 2026, though some came from leftover manual PINs). So several state entries can hold the same `visitorId`: `cleanupExpiredVisitors()` deletes the visitor only with the last of them, and `findProcessedByVisitorId()` picks the booking being arrived for. Access also covers the gap between the two bookings. `updateVisitorWindow()` uses UniFi's update-visitor endpoint and reads the visitor back; on any mismatch the member gets a separate PIN as before. **That endpoint has not been confirmed in production yet** — look for `Could not extend existing PIN` in the logs.
 
 ### Events — three access modes, controlled by `EVENT_ACCESS_MODE`
 - **`pin_individual`** (default) — same as reservations, one Visitor + PIN per registrant. State key: `evt:eventId:eventDateId:memberId`
@@ -185,9 +188,21 @@ Routes:
 - `GET /admin` — dashboard, requires auth
 - `POST /admin/resend` — re-sends PIN email/SMS for a given `reservationId`/`playerId` pair, requires auth
 - `GET /health` — no auth, basic liveness check
+- `POST /mcp` — no session auth (`MCP_TOKEN` as a Bearer header or `?token=`); read-only monitoring tools for AI agents. Returns 404 when `MCP_TOKEN` is unset.
 - `POST /webhook/unifi-unlock` — no session auth (shared-secret `?secret=` query param instead); accepts UniFi Access Alarm Manager webhook deliveries for the optional Auto Check-In feature (see that section above). Returns 404 when `AUTO_CHECKIN_ENABLED` is false.
 
 Dashboard cards show a yellow badge (`Event`, `Event (shared PIN)`, or `Event (door unlock)`) to visually distinguish event-derived access from reservation-derived access — see the `isEvent`/`typeLabel` logic in `dashboardPage()`.
+
+---
+
+## Monitoring (optional, `ALERT_EMAIL`, `MCP_TOKEN`)
+
+User-facing docs: `docs/monitoring.md`. The in-memory `monitor` object records deliveries, access changes and per-endpoint API health, and is saved once per cycle to `courtpin-history.json` next to `STATE_FILE` — separate from `state.json` so it can never affect access.
+
+- **Never put PINs, email addresses or phone numbers in `monitor`.** The MCP tools return it to AI agents. Pass error text through `scrub()`.
+- **The MCP tools are read-only and make no outbound requests.** Don't add one that changes access without asking.
+- Health is tracked per endpoint via axios interceptors (`watchService`), because a missing API role breaks one endpoint while the rest work. Only no response, 401, 403, 429 and 5xx count as failing, plus unsuccessful reads reported inside an HTTP 200.
+- `blockedPins` lists members whose usual PIN UniFi refused with no CourtPin visitor holding it — usually an old manual PIN.
 
 ---
 
@@ -229,6 +244,7 @@ Releases are tagged on GitHub (`github.com/jchette/courtpin/releases`) following
 - `docs/admin-portal.md` — using the PIN lookup/resend portal
 - `docs/auto-checkin.md` — optional PIN-unlock → CourtReserve check-in feature: setup, `CheckInStatusId`/`Check-In` role gotchas, known limitations
 - `docs/courtreserve-openapi-organization.json` — trimmed CourtReserve OpenAPI reference (Check-In, Reservation Report, Event Registration Report, Event Calendar, Attendance Report)
+- `docs/monitoring.md` — outage alerts and the read-only MCP server for AI agents
 - `docs/troubleshooting.md` — symptom → cause → fix, including the UniFi Fabric PIN-length setting
 
 Keep these in sync when changing behavior — this project has been burned before by docs drifting out of date after a code change (see the SMS STOP-line and PIN_MODE doc-sync fixes in project history). When you change a env var's behavior or add a new one, update `env.example`, `docs/configuration.md`, and the README feature list in the same pass.

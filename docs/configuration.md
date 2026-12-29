@@ -54,6 +54,8 @@ CHECKIN_WEBHOOK_SECRET=
 CHECKIN_STATUS_ID=
 PERMANENT_ACCESS_MEMBERSHIP_KEYWORD=
 GYM_MEMBERSHIP_KEYWORD=
+ALERT_EMAIL=
+MCP_TOKEN=
 ```
 
 > **Note on hex colors:** Railway treats `#` as a comment character. Enter hex colors **without** the `#` symbol. For `#1a56db` enter `1a56db`. The code adds it automatically.
@@ -257,3 +259,14 @@ When a gym member books a court, the booking email shows their usual PIN. If the
 4. Set `GYM_MEMBERSHIP_KEYWORD`. If `PERMANENT_ACCESS_MEMBERSHIP_KEYWORD` was set for the same members it can be cleared; if both match a member, the gym setting wins.
 
 CourtPin must be running each day to issue that day's passes. If it stops, existing passes expire at closing time. Works with either `PIN_MODE`. Auto check-in is not triggered by a gym member's PIN.
+
+---
+
+## Monitoring (optional)
+
+| Variable | Required | Default | Description |
+|---|---|---|---|
+| `ALERT_EMAIL` | No | — | Address(es, comma-separated) emailed when CourtReserve or UniFi requests keep failing for about 10 minutes, and again on recovery. |
+| `MCP_TOKEN` | No | — | Turns on the read-only `/mcp` endpoint for AI agents. At least 32 characters. |
+
+See [monitoring.md](monitoring.md) for setup and what is shared.

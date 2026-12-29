@@ -34,6 +34,8 @@ Optionally, members whose CourtReserve membership tier already has permanent 24/
 
 Optionally, members on a gym membership can get a PIN that works during the club's open hours without booking a court, with the hours synced from CourtReserve — see `GYM_MEMBERSHIP_KEYWORD` in [docs/configuration.md](docs/configuration.md#gym-members-optional).
 
+Optionally, get an email when CourtReserve or UniFi can't be reached, and let AI agents check on CourtPin through a read-only MCP server — see [docs/monitoring.md](docs/monitoring.md).
+
 ---
 
 ## Example timeline
