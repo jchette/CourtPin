@@ -42,6 +42,7 @@ ADMIN_SECRET=choose_a_strong_password_here
 EVENT_ACCESS_MODE=pin_individual
 EVENT_ACCESS_BUFFER_MINUTES=30
 EVENT_UNLOCK_NOTIFY=false
+EVENT_REQUIRE_COURT=false
 PIN_MODE=random
 STATIC_PIN_LENGTH=full
 NOTIFY_MINUTES_BEFORE=60
@@ -78,7 +79,7 @@ CourtReserve uses **HTTP Basic Authentication** — `CR_ORG_ID` is sent as the u
 |---|---|---|
 | `ReservationReport` | Read | Today's court reservations; admin portal PIN lookup |
 | `EventRegistrationReport` | Read | Today's event registrations (including guests) |
-| `EventCalendar` | Read | Resolving an event session's reservation ID for auto check-in (`pin_individual` only) |
+| `EventCalendar` | Read | Resolving an event session's reservation ID for auto check-in (`pin_individual` only), and checking for a court (`EVENT_REQUIRE_COURT`) |
 | `Member` | Read | Permanent-access membership check (`PERMANENT_ACCESS_MEMBERSHIP_KEYWORD`) and finding gym members (`GYM_MEMBERSHIP_KEYWORD`) |
 | Website settings (the role covering `GET /api/v1/websitesettings/general`) | Read | The club's hours of operation (`GYM_MEMBERSHIP_KEYWORD` only) |
 | `Check-In` | Write | Auto check-in (`AUTO_CHECKIN_ENABLED` only) |
@@ -195,6 +196,7 @@ Find hex color codes at [htmlcolorcodes.com](https://htmlcolorcodes.com).
 | `EVENT_ACCESS_MODE` | No | `pin_individual` | How door access is granted to event registrants. `pin_individual` — each registrant gets their own unique PIN. `pin_shared` — one PIN for the whole event sent to all registrants. `unlock` — door(s) unlocked for the event duration, no PINs. |
 | `EVENT_ACCESS_BUFFER_MINUTES` | No | `30` | How many minutes before the event start that access activates. Independent of `ACCESS_BUFFER_MINUTES` for reservations. |
 | `EVENT_UNLOCK_NOTIFY` | No | `false` | Unlock mode only. Set `true` to send an email and optional SMS to all registrants notifying them the facility will be open. |
+| `EVENT_REQUIRE_COURT` | No | `false` | Set `true` to skip events with no court assigned in CourtReserve (e.g. league sign-up placeholders): no PINs, door unlocks or messages. If a court is assigned later, access follows within about 5 minutes. If CourtPin can't tell whether an event has a court, it grants access as normal. Leave `false` if you run events that don't use a court. |
 | `PIN_MODE` | No | `random` | How PINs are generated. `random` creates a new PIN each reservation. `static` uses the member's CourtReserve `OrganizationMemberId` as their PIN — members learn it once and reuse it forever. Static mode requires UniFi Access PIN mode set to **Variable Length** (Access → Settings → General → PIN). |
 | `STATIC_PIN_LENGTH` | No | `full` | Only applies when `PIN_MODE=static`. `full` uses the entire `OrganizationMemberId` as the PIN. A number (e.g. `4`, `6`, `8`) truncates to the last N digits — set this to match a fixed PIN length configured on the UniFi side (e.g. Fabric sites — see `docs/troubleshooting.md`). Applies universally to both reservations and events since it reflects the UniFi installation's configuration, not any individual booking. If a truncated PIN collides with another member's active PIN, CourtPin automatically retries with more digits, then falls back to a random PIN — see `docs/troubleshooting.md`. |
 | `NOTIFY_MINUTES_BEFORE` | No | `60` | How many minutes before a reservation to send the PIN. |

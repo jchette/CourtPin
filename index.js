@@ -105,6 +105,7 @@ const config = {
     accessBufferMinutes: parseInt(process.env.EVENT_ACCESS_BUFFER_MINUTES || '30', 10),
     // unlock mode only: send an email/SMS notification that the facility is open
     unlockNotify:        process.env.EVENT_UNLOCK_NOTIFY === 'true',
+    requireCourt:        process.env.EVENT_REQUIRE_COURT === 'true',
   },
   checkin: {
     // Optional feature: a UniFi Access PIN-code door unlock automatically submits
@@ -698,7 +699,10 @@ async function fetchTodaysEventRegistrations() {
   return resp.data.Data || [];
 }
 
-// Resolves the ReservationId for one event session — needed so pin_individual
+// Looks up one event session on the calendar. Returns its ReservationId and
+// whether it has a court (null when unknown, so callers never withhold access on
+// a guess — the registration report's own Courts field is empty even for events
+// that have courts, so it can't be used). The ReservationId is needed so pin_individual
 // event registrants can be auto-checked-in via the PIN-unlock webhook (see
 // processUnlockWebhookEvent), since EventRegistrationReport doesn't expose a
 // ReservationId itself, only EventId/EventDateId. Queries eventlist scoped to
@@ -710,7 +714,7 @@ async function fetchTodaysEventRegistrations() {
 // already auto-cancelled (e.g. this club's low-participation auto-cancel,
 // which frees the court) can still be matched — a stale/cancelled
 // ReservationId just fails cleanly later at the actual check-in call.
-async function fetchEventReservationId(eventId, sessionStart, sessionEnd) {
+async function fetchEventSession(eventId, sessionStart, sessionEnd) {
   const startOfDay = new Date(sessionStart.getFullYear(), sessionStart.getMonth(), sessionStart.getDate(), 0,  0,  0);
   const endOfDay   = new Date(sessionStart.getFullYear(), sessionStart.getMonth(), sessionStart.getDate(), 23, 59, 59);
 
@@ -733,7 +737,10 @@ async function fetchEventReservationId(eventId, sessionStart, sessionEnd) {
     new Date(row.EndDateTime).getTime()   === sessionEnd.getTime()
   );
 
-  return match ? match.ReservationId : null;
+  return {
+    reservationId: match ? match.ReservationId : null,
+    hasCourt:      Array.isArray(match?.Courts) ? match.Courts.length > 0 : null,
+  };
 }
 
 async function fetchMemberPage(params) {
@@ -1239,6 +1246,10 @@ function registrantKey(reg) {
   return reg.OrganizationMemberId || reg.PublicBookingId;
 }
 
+// Event sessions last seen without a court (EVENT_REQUIRE_COURT) → when checked.
+const courtlessEvents = new Map();
+const COURTLESS_RECHECK_MS = 5 * 60_000;
+
 async function processEvents(registrations, state) {
   // Group registrations by eventId:eventDateId so we handle each event session once
   const eventMap = new Map();
@@ -1266,13 +1277,37 @@ async function processEvents(registrations, state) {
     const startEpoch = toEpoch(startDate) - (bufferMins * 60);
     const mode       = config.events.accessMode;
 
+    // Looked up at most once per session per cycle, and only when needed.
+    let sessionLookup;
+    const lookUpSession = () => (sessionLookup ??= fetchEventSession(first.EventId, startDate, endDate));
+
+    if (config.events.requireCourt) {
+      const pending = mode === 'pin_individual'
+        ? regs.some(r => registrantKey(r) && !state.processed[`evt:${eventKey}:${registrantKey(r)}`])
+        : !state.processed[`evt:${eventKey}:${mode === 'pin_shared' ? 'shared' : 'unlock'}`];
+      if (pending) {
+        // Rechecked every few minutes, in case a court is assigned later.
+        if (nowMs - (courtlessEvents.get(eventKey) || 0) < COURTLESS_RECHECK_MS) continue;
+        const hasCourt = await lookUpSession().then(r => r.hasCourt, err => {
+          log('warn', 'Could not check whether event has a court — treating it as if it does', { eventKey, err: err.message });
+          return null;
+        });
+        if (hasCourt === false) {
+          if (!courtlessEvents.has(eventKey)) log('info', 'Event has no court assigned — skipping', { eventKey, eventName, registrantCount: regs.length });
+          courtlessEvents.set(eventKey, nowMs);
+          continue;
+        }
+        courtlessEvents.delete(eventKey);
+      }
+    }
+
     log('info', `Processing event [${mode}]`, { eventKey, eventName, registrantCount: regs.length, minutesUntilStart: Math.round(minutesUntilStart) });
 
     // ── pin_individual: one visitor + PIN per registrant ──────────────────
     // One visitor/PIN per registrant means (unlike pin_shared/unlock) the
     // PIN-unlock webhook's visitor UUID unambiguously identifies who entered,
     // so these entries also carry a reservationId to support auto check-in
-    // (see fetchEventReservationId / processUnlockWebhookEvent).
+    // (see fetchEventSession / processUnlockWebhookEvent).
     if (mode === 'pin_individual') {
       let reservationId;
       let reservationIdFetched = false;
@@ -1303,7 +1338,7 @@ async function processEvents(registrations, state) {
         // won't be eligible for PIN-unlock auto check-in this session.
         if (!reservationIdFetched) {
           try {
-            reservationId = await fetchEventReservationId(reg.EventId, startDate, endDate);
+            ({ reservationId } = await lookUpSession());
           } catch (err) {
             log('warn', 'Failed to resolve event reservationId — auto check-in unavailable for this session', { eventKey, err: err.message });
             reservationId = null;
@@ -1731,7 +1766,7 @@ async function cleanupExpiredVisitors(state) {
 // Handles one event from the UniFi Access unlock webhook (see the
 // /webhook/unifi-unlock route in the Admin Server section). Plain
 // court-reservation entries and pin_individual event entries carry a
-// reservationId (see processReservation / fetchEventReservationId) and are
+// reservationId (see processReservation / fetchEventSession) and are
 // eligible for auto check-in. pin_shared/unlock event entries are matched
 // but always skipped — those modes use one shared visitor/credential for the
 // whole event, so the webhook's visitor UUID can't identify which specific
