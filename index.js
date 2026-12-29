@@ -2387,10 +2387,16 @@ function startAdminServer() {
       req.on('end', async () => {
         try {
           const { reservationId, playerId } = JSON.parse(body || '{}');
-          const key   = `${reservationId}:${playerId}`;
-          const entry = state.processed[key];
+          // Event cards send the ID without the "evt:" prefix their state key has.
+          const isEvent = !state.processed[`${reservationId}:${playerId}`];
+          const key     = `${isEvent ? 'evt:' : ''}${reservationId}:${playerId}`;
+          const entry   = state.processed[key];
           if (!entry)     return sendJson(404, { error: 'Record not found.' });
           if (!entry.pin) return sendJson(409, { error: 'PIN not stored for this record.' });
+
+          if (entry.type === 'event_shared') {
+            return sendJson(409, { error: 'This PIN is shared by everyone in the event, so it has no single recipient. Read it to the member instead.' });
+          }
 
           if (entry.type === 'gym') {
             await notifyGymMember({ ...entry, hours: state.gym.hours });
@@ -2422,9 +2428,10 @@ function startAdminServer() {
             }
           } catch (e) { log('warn', 'Could not fetch CR details for resend', { err: e.message }); }
 
-          await sendAccessEmail({ to: entry.email, memberName, pin: entry.pin, startDate, endDate, courts, accessBufferMinutes: config.accessBufferMinutes });
+          const accessBufferMinutes = isEvent ? config.events.accessBufferMinutes : config.accessBufferMinutes;
+          await sendAccessEmail({ to: entry.email, memberName, pin: entry.pin, startDate, endDate, courts, accessBufferMinutes, courtLabel: isEvent ? 'Event' : 'Court' });
           if (config.twilio.enabled && phone) {
-            await sendAccessSms({ to: phone, memberName, pin: entry.pin, startDate, courts, accessBufferMinutes: config.accessBufferMinutes });
+            await sendAccessSms({ to: phone, memberName, pin: entry.pin, startDate, courts, accessBufferMinutes });
           }
           recordResend(key);
           log('info', 'Admin resend', { reservationId, playerId, email: entry.email });
