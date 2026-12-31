@@ -102,7 +102,7 @@ When it matches, `processReservation` and the `pin_individual` branch of `proces
 - **Gym visitors carry their own `remarks` tag, `GYM_MARKER`**, so the sync can delete ones missing from state (after a state reset they'd hold the member's usual PIN). `fetchExpiredUnifiVisitors()` accepts either tag.
 - A new gym member with a live booking visitor waits for it to expire, because it holds the PIN the gym pass needs.
 - Gym passes carry no `reservationId`, so auto check-in skips them.
-- **Live in production since 2026-12-30** (`GYM_MEMBERSHIP_KEYWORD=Gym`): hours, the member list and the `Email` field on `member/get` all confirmed working. **Still unverified:** the phone field name (tried as `Phone`/`PhoneNumber`/`MobilePhone`; SMS is off here), the overnight rollover to the next day's pass, and the exact name of the API key role for website settings.
+- **Live in production since 2026-12-30** (`GYM_MEMBERSHIP_KEYWORD=Gym`): hours, the member list and the `Email` field on `member/get` and the overnight rollover to the next day's pass (same PIN, no repeat message) all confirmed working. **Still unverified:** the phone field name (tried as `Phone`/`PhoneNumber`/`MobilePhone`; SMS is off here) and the exact name of the API key role for website settings.
 
 ---
 
